@@ -22,9 +22,13 @@ const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// A complex radix-2 FFT of 2048 points.
 struct Fft {
-    cos: Vec<f32>,
-    sin: Vec<f32>,
     rev: Vec<u16>,
+    /// Each stage's twiddles in the order its butterflies take them
+    /// (`stages[s]` for `len = 2 << s`: `half` cosines, then `half` sines),
+    /// so that a stage's inner loop reads them one after another and can be
+    /// vectorised. The same values as `cos[k * step]` and `sin[k * step]` of
+    /// one table: the arithmetic, and so every result, is unchanged.
+    stages: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 fn fft() -> &'static Fft {
@@ -32,13 +36,20 @@ fn fft() -> &'static Fft {
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
         let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        let (cos, sin) = (0..N / 2)
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..N / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        Fft { cos, sin, rev }
+        let mut stages = Vec::new();
+        let mut len = 2;
+        while len <= N {
+            let (half, step) = (len / 2, N / len);
+            stages.push(((0..half).map(|k| cos[k * step]).collect(), (0..half).map(|k| sin[k * step]).collect()));
+            len *= 2;
+        }
+        Fft { rev, stages }
     })
 }
 
@@ -53,22 +64,20 @@ impl Fft {
             }
         }
         let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            for start in (0..N).step_by(len) {
+        for (cos, sin) in &self.stages {
+            let half = cos.len();
+            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                let (re_a, re_b) = re.split_at_mut(half);
+                let (im_a, im_b) = im.split_at_mut(half);
                 for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
+                    let (wr, wi) = (cos[k], sign * sin[k]);
+                    let (br, bi) = (re_b[k] * wr - im_b[k] * wi, re_b[k] * wi + im_b[k] * wr);
+                    re_b[k] = re_a[k] - br;
+                    im_b[k] = im_a[k] - bi;
+                    re_a[k] += br;
+                    im_a[k] += bi;
                 }
             }
-            len *= 2;
         }
     }
 }
@@ -86,6 +95,11 @@ pub(super) struct Convolver {
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
     quiet: usize,
+    /// Which ring slots hold a silent block (a spectrum of zeros), left out
+    /// of the sum: each adds nothing to it. Mostly silent rings (a sound
+    /// that starts or ends, reverb sends between sounds) cost only their
+    /// blocks with sound.
+    silent: Vec<bool>,
 }
 
 impl Convolver {
@@ -122,6 +136,7 @@ impl Convolver {
             x_im: vec![0f32; parts * B],
             head: 0,
             quiet: usize::MAX,
+            silent: vec![true; parts],
         })
     }
 
@@ -131,6 +146,7 @@ impl Convolver {
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
+        self.silent[self.head] = silent;
         if silent {
             self.x_re[slot..slot + B].fill(0.0);
             self.x_im[slot..slot + B].fill(0.0);
@@ -152,7 +168,11 @@ impl Convolver {
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
         for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
+            let at = (self.head + self.parts - k) % self.parts;
+            if self.silent[at] {
+                continue;
+            }
+            let x = at * B;
             let h = k * B;
             let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
             let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
