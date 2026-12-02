@@ -336,6 +336,15 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // The title's LOD and culling settings (VICTORY_LOD_SCALE,
+    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it):
+    // fewer draws for the submitting thread (victory-loader's detail.rs).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
