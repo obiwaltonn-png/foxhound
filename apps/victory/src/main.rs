@@ -193,6 +193,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // An instrumented build's profile file (pgo.rs; nothing in a normal build).
+    victory_hle::pgo::start();
     // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();

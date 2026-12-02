@@ -468,6 +468,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Before the suspend, which the launcher may cut short (pgo.rs).
+    crate::pgo::dump();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -569,6 +571,8 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // An instrumented build's profile, which the end below would lose (pgo.rs).
+    crate::pgo::dump();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
