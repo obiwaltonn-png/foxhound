@@ -344,6 +344,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // The title's texture streaming limits (VICTORY_TITLE_STREAM_RING,
+        // VICTORY_TITLE_TEX_JOB_CAPS, VICTORY_TITLE_TEX_POOL_MB; each off
+        // without it): victory-loader's stream_limits.rs.
+        // SAFETY: as above.
+        unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

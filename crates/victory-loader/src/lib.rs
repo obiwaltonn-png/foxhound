@@ -27,6 +27,7 @@ mod crash;
 pub mod detail;
 pub mod frame_rate;
 pub mod prepare;
+pub mod stream_limits;
 pub(crate) mod publish;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

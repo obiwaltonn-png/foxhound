@@ -110,6 +110,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Looks behind the guard in a row (no write seen) that found the
+    /// texture as it was ([`hash_backoff`]).
+    quiet: u32,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -159,6 +162,47 @@ const HOT_FRAMES: u64 = 64;
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a guarded texture the guard saw no write to, whose last
+/// [`backoff_after`] looks behind the guard found it as it was, takes only one
+/// of every [`backoff_every`] of its turns (`VICTORY_TEXTURE_HASH_BACKOFF=1`;
+/// off unless asked). A write the guard sees, a change the hash finds, a
+/// partly mapped read and a hot texture start it over; so a write the guard
+/// misses to a quiet texture shows at most `N` turns later than without it
+/// (128 frames with 16 and turns of 8), and everything the guard sees is read
+/// at once, as before.
+///
+/// From eikkapine/jaxe (`JAXE_TEXTURE_HASH_BACKOFF`, GPL-3.0; after
+/// kylepelham/El1xr d9fc89a4). jaxe measured, standing at one save in turns
+/// of 4 s: the frame's median 0.8 to 1.7 ms shorter and the submitting thread
+/// 2.6 to 2.9 ms, no texture late or wrong in a tour with it on.
+fn hash_backoff() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_HASH_BACKOFF")
+}
+
+/// One turn in this many for a quiet texture ([`hash_backoff`];
+/// `VICTORY_TEXTURE_HASH_BACKOFF_N`, 16).
+fn backoff_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_N").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 1).unwrap_or(16)
+    })
+}
+
+/// Looks in a row that found a texture as it was before it backs off
+/// ([`hash_backoff`]; `VICTORY_TEXTURE_HASH_BACKOFF_AFTER`, 4).
+fn backoff_after() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_AFTER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u32).max(1))
+}
+
+/// Whether the turn of the texture at `start` in `frame` is one a quiet
+/// texture leaves out ([`hash_backoff`]): its turns, counted by the frame and
+/// the address as the turns themselves are (`hash_every` frames apart), are
+/// taken one in `every` once `quiet` reached `after`.
+fn turn_skipped(frame: u64, start: usize, quiet: u32, after: u32, every: u64, hash_every: u64) -> bool {
+    quiet >= after && !(frame.wrapping_add((start >> 16) as u64) / hash_every).is_multiple_of(every)
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1554,13 +1598,20 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            // A quiet texture takes one of its turns in N ([`hash_backoff`]).
+            let skipped =
+                turn && !hot && hash_backoff() && turn_skipped(frame, start, last.quiet, backoff_after(), backoff_every(), HASH_EVERY);
+            if !exact && unwritten && (!turn || skipped) && !hot {
                 return 0;
+            }
+            if !unwritten {
+                last.quiet = 0;
             }
             blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            last.quiet = 0;
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -1610,6 +1661,8 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            // (A partly mapped texture is not quiet: [`hash_backoff`].)
+            last.quiet = 0;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1644,6 +1697,9 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if blind {
+                        last.quiet = last.quiet.saturating_add(1);
+                    }
                     return size;
                 }
                 last.hash = Some(hash);
@@ -1661,6 +1717,9 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if blind {
+                last.quiet = last.quiet.saturating_add(1);
+            }
             return size;
         }
         last.hash = Some(hash);
@@ -2614,6 +2673,20 @@ mod allocation_costs {
             }
             println!("{mb} MB: a fingerprint, {:.1} us", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
         }
+    }
+
+    /// A quiet texture keeps one turn in `every`; one not yet quiet keeps
+    /// them all ([`super::turn_skipped`]).
+    #[test]
+    fn a_quiet_texture_keeps_one_turn_in_n() {
+        use super::turn_skipped;
+        let start = 0x37 << 16;
+        // The texture's turns: frames whose (frame + start/64K) is a multiple of 8.
+        let turns: Vec<u64> = (0..8 * 64u64).filter(|f| (f + 0x37).is_multiple_of(8)).collect();
+        assert_eq!(turns.len(), 64);
+        assert!(turns.iter().all(|&f| !turn_skipped(f, start, 3, 4, 16, 8)), "not quiet yet");
+        let kept = turns.iter().filter(|&&f| !turn_skipped(f, start, 4, 4, 16, 8)).count();
+        assert_eq!(kept, 4, "one turn in 16");
     }
 
     /// The digest tells every length and every changed byte apart, zeros
